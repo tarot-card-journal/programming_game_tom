@@ -65,7 +65,7 @@ enum Target {
     Base,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
     Move(Direction),
     Wait,
@@ -80,12 +80,65 @@ enum Action {
     Jump(usize),
     JumpIf(Condition, usize),
     JumpUnless(Condition, usize),
+    // Assign a variable to the value of an expression evaluated in the
+    // worker's own Variables scope.
+    Set(String, Expr),
+    // Start of a `repeat N {` block. `count_expr` is evaluated each time the
+    // worker reaches this instruction; if positive its value is pushed onto
+    // the worker's repeat_stack and execution falls through into the body.
+    // `end_pc` is the index of the matching EndRepeat — used to skip the
+    // body when the count is zero or negative.
+    Repeat { count_expr: Expr, end_pc: usize },
+    // End of a `repeat` block (emitted for its closing `}`). Decrements the
+    // top of the worker's repeat_stack; if still positive, jumps pc back
+    // into the body. Otherwise pops the counter and falls through.
+    EndRepeat { start_pc: usize },
+    // `break` inside a `repeat` block. A plain Jump past the EndRepeat would
+    // leave the loop's counter on repeat_stack, so this pops it first and
+    // then jumps to the target (first instruction past the block).
+    BreakRepeat(usize),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Condition {
     // True when the worker's inventory queue contains at least one of this kind.
     Carrying(ResourceKind),
+}
+
+// Per-worker variable value. An enum (rather than i64 directly) so future
+// kinds (Direction, ResourceKind, Bool, ...) can be added without rewriting
+// the storage and eval plumbing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Value {
+    Int(i64),
+}
+
+impl Value {
+    fn as_int(&self) -> i64 {
+        let Self::Int(n) = self;
+        *n
+    }
+}
+
+// A runtime expression. Evaluated against a worker's Variables each time the
+// owning Action is executed, so changes to variables are immediately visible
+// to later instructions in the same program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Expr {
+    IntLit(i64),
+    Var(String),
+}
+
+impl Expr {
+    // Undefined variables resolve to 0. Keeps the language permissive — a
+    // program that misspells a name still runs and behaves as if the variable
+    // were never touched, which mirrors how a fresh `set` would initialize it.
+    fn eval(&self, vars: &Variables) -> i64 {
+        match self {
+            Expr::IntLit(n) => *n,
+            Expr::Var(name) => vars.get(name).map(|v| v.as_int()).unwrap_or(0),
+        }
+    }
 }
 
 // Per-tick tile lock key. Each (GridPos, TileAction) pair can be acquired at
@@ -375,9 +428,36 @@ fn smoothstep(t: f32) -> f32 {
 struct Program {
     instructions: Vec<Action>,
     pc: usize,
+    // Per-worker runtime stack of remaining repeat iterations, innermost on
+    // top. Pushed by Action::Repeat, decremented and popped by
+    // Action::EndRepeat. Lives on Program because every worker's loop state
+    // diverges even though the instruction list is shared.
+    repeat_stack: Vec<i64>,
 }
 
+// Per-worker variable bindings. Reset to empty on Compile & Load so a new
+// program never sees a previous run's state. Reads of an undefined name
+// return None and Expr::eval treats that as 0 — see Expr::eval.
+#[derive(Component, Default)]
+struct Variables {
+    map: HashMap<String, Value>,
+}
+
+impl Variables {
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.map.get(name)
+    }
+
+    fn set(&mut self, name: &str, value: Value) {
+        self.map.insert(name.to_string(), value);
+    }
+}
+
+// Every worker gets a Variables scope automatically — step_workers queries
+// for it, so a worker spawned without one would silently never execute its
+// program (this matters for tests, which spawn workers by hand).
 #[derive(Component)]
+#[require(Variables)]
 struct Worker;
 
 // Named ResourceNode (not Resource) to avoid shadowing bevy::prelude::Resource,
@@ -839,9 +919,11 @@ fn spawn_worker(
             Inventory::default(),
             NavState::default(),
             BumpCount::default(),
+            Variables::default(),
             Program {
                 instructions: program,
                 pc: 0,
+                repeat_stack: Vec::new(),
             },
             MoveAnim {
                 prev: world_pos,
@@ -1073,6 +1155,17 @@ enum BlockFrame {
         line: usize,
         pending_breaks: Vec<usize>,
     },
+    // Open `repeat N`. `start_pc` is the index of the Action::Repeat that
+    // opened it; its `end_pc` is patched to the EndRepeat emitted on `}`.
+    // `pending_breaks` are BreakRepeat jumps to patch to the block's end,
+    // `pending_continues` are Jumps to patch to the EndRepeat itself (so a
+    // `continue` still decrements the counter).
+    Repeat {
+        start_pc: usize,
+        line: usize,
+        pending_breaks: Vec<usize>,
+        pending_continues: Vec<usize>,
+    },
 }
 
 impl BlockFrame {
@@ -1080,7 +1173,8 @@ impl BlockFrame {
         match self {
             BlockFrame::If { line, .. }
             | BlockFrame::Else { line, .. }
-            | BlockFrame::Loop { line, .. } => *line,
+            | BlockFrame::Loop { line, .. }
+            | BlockFrame::Repeat { line, .. } => *line,
         }
     }
 
@@ -1089,6 +1183,7 @@ impl BlockFrame {
             BlockFrame::If { .. } => "if",
             BlockFrame::Else { .. } => "else",
             BlockFrame::Loop { .. } => "while",
+            BlockFrame::Repeat { .. } => "repeat",
         }
     }
 }
@@ -1098,16 +1193,18 @@ fn parse_program(src: &str) -> Result<Vec<Action>, String> {
     let mut frames: Vec<BlockFrame> = Vec::new();
 
     for (i, line) in src.lines().enumerate() {
+        let line_no = i + 1;
         let code = line.split('#').next().unwrap_or("").trim();
         if code.is_empty() {
             continue;
         }
-        // Normalize paren/comma syntax to whitespace so navigate_to(closest,
-        // energy) and navigate_to closest energy both parse the same way.
+        // Normalize paren/comma/equals syntax to whitespace so
+        // `navigate_to(closest, energy)`, `navigate_to closest energy`,
+        // `set x = 5`, and `set x=5` all tokenize the same way.
         // Braces are kept as standalone tokens — pad with spaces so they
         // tokenize cleanly even when adjacent to other words (e.g. `cond){`).
         let normalized = code
-            .replace(['(', ')', ','], " ")
+            .replace(['(', ')', ',', '='], " ")
             .replace('{', " { ")
             .replace('}', " } ")
             .to_ascii_lowercase();
@@ -1147,34 +1244,68 @@ fn parse_program(src: &str) -> Result<Vec<Action>, String> {
                 });
                 continue;
             }
+            ["repeat", count, "{"] => {
+                let count_expr = parse_expr_atom(count, line_no)?;
+                let start_pc = out.len();
+                // end_pc is patched when the matching `}` is parsed.
+                out.push(Action::Repeat {
+                    count_expr,
+                    end_pc: usize::MAX,
+                });
+                frames.push(BlockFrame::Repeat {
+                    start_pc,
+                    line: line_no,
+                    pending_breaks: Vec::new(),
+                    pending_continues: Vec::new(),
+                });
+                continue;
+            }
             ["break"] => {
                 // Find the innermost enclosing loop and queue a placeholder
                 // jump to be patched when the loop closes. If/Else frames
                 // are skipped so `break` inside nested `if`s still targets
-                // the surrounding loop.
-                let pending_breaks = frames.iter_mut().rev().find_map(|f| match f {
-                    BlockFrame::Loop { pending_breaks, .. } => Some(pending_breaks),
-                    _ => None,
-                });
-                let pending_breaks = pending_breaks.ok_or_else(|| {
-                    format!("line {}: `break` outside a loop", i + 1)
-                })?;
+                // the surrounding loop. Breaking out of a `repeat` must also
+                // pop its counter, hence the distinct BreakRepeat action.
                 let idx = out.len();
-                out.push(Action::Jump(usize::MAX));
-                pending_breaks.push(idx);
+                let innermost_loop = frames.iter_mut().rev().find(|f| {
+                    matches!(f, BlockFrame::Loop { .. } | BlockFrame::Repeat { .. })
+                });
+                match innermost_loop {
+                    Some(BlockFrame::Loop { pending_breaks, .. }) => {
+                        out.push(Action::Jump(usize::MAX));
+                        pending_breaks.push(idx);
+                    }
+                    Some(BlockFrame::Repeat { pending_breaks, .. }) => {
+                        out.push(Action::BreakRepeat(usize::MAX));
+                        pending_breaks.push(idx);
+                    }
+                    _ => return Err(format!("line {}: `break` outside a loop", line_no)),
+                }
                 continue;
             }
             ["continue"] => {
                 // Continue jumps to the loop's top (where the condition is
-                // re-evaluated). Target is known immediately, no patching.
-                let loop_start = frames.iter().rev().find_map(|f| match f {
-                    BlockFrame::Loop { loop_start, .. } => Some(*loop_start),
-                    _ => None,
+                // re-evaluated), or for `repeat` to its EndRepeat (where the
+                // counter is decremented) — that index isn't known yet, so
+                // it's patched on `}`.
+                let idx = out.len();
+                let innermost_loop = frames.iter_mut().rev().find(|f| {
+                    matches!(f, BlockFrame::Loop { .. } | BlockFrame::Repeat { .. })
                 });
-                let loop_start = loop_start.ok_or_else(|| {
-                    format!("line {}: `continue` outside a loop", i + 1)
-                })?;
-                out.push(Action::Jump(loop_start));
+                match innermost_loop {
+                    Some(BlockFrame::Loop { loop_start, .. }) => {
+                        out.push(Action::Jump(*loop_start));
+                    }
+                    Some(BlockFrame::Repeat {
+                        pending_continues, ..
+                    }) => {
+                        out.push(Action::Jump(usize::MAX));
+                        pending_continues.push(idx);
+                    }
+                    _ => {
+                        return Err(format!("line {}: `continue` outside a loop", line_no))
+                    }
+                }
                 continue;
             }
             ["}", "else", "{"] => {
@@ -1226,6 +1357,26 @@ fn parse_program(src: &str) -> Result<Vec<Action>, String> {
                             patch_jump_target(&mut out[brk], block_end);
                         }
                     }
+                    BlockFrame::Repeat {
+                        start_pc,
+                        pending_breaks,
+                        pending_continues,
+                        ..
+                    } => {
+                        let end_pc = out.len();
+                        out.push(Action::EndRepeat { start_pc });
+                        let block_end = out.len();
+                        let Action::Repeat { end_pc: slot, .. } = &mut out[start_pc] else {
+                            unreachable!("repeat frame pointed at a non-repeat action");
+                        };
+                        *slot = end_pc;
+                        for cont in pending_continues {
+                            patch_jump_target(&mut out[cont], end_pc);
+                        }
+                        for brk in pending_breaks {
+                            patch_jump_target(&mut out[brk], block_end);
+                        }
+                    }
                 }
                 continue;
             }
@@ -1241,7 +1392,7 @@ fn parse_program(src: &str) -> Result<Vec<Action>, String> {
             ["pickup"] | ["grab"] | ["take"] => Action::Pickup(None),
             ["pickup", k] | ["grab", k] | ["take", k] => {
                 let kind = ResourceKind::from_token(k).ok_or_else(|| {
-                    format!("line {}: unknown resource kind '{}'", i + 1, k)
+                    format!("line {}: unknown resource kind '{}'", line_no, k)
                 })?;
                 Action::Pickup(Some(kind))
             }
@@ -1252,7 +1403,7 @@ fn parse_program(src: &str) -> Result<Vec<Action>, String> {
                     other => {
                         return Err(format!(
                             "line {}: unknown nav qualifier '{}'",
-                            i + 1,
+                            line_no,
                             other
                         ))
                     }
@@ -1262,11 +1413,16 @@ fn parse_program(src: &str) -> Result<Vec<Action>, String> {
                 } else if let Some(kind) = ResourceKind::from_token(t) {
                     Target::Resource(kind)
                 } else {
-                    return Err(format!("line {}: unknown nav target '{}'", i + 1, t));
+                    return Err(format!("line {}: unknown nav target '{}'", line_no, t));
                 };
                 Action::NavigateTo(qualifier, target)
             }
-            _ => return Err(format!("line {}: unknown instruction '{}'", i + 1, code)),
+            ["set", name, value] => {
+                validate_identifier(name, line_no)?;
+                let expr = parse_expr_atom(value, line_no)?;
+                Action::Set((*name).to_string(), expr)
+            }
+            _ => return Err(format!("line {}: unknown instruction '{}'", line_no, code)),
         };
         out.push(action);
     }
@@ -1292,7 +1448,10 @@ fn parse_program(src: &str) -> Result<Vec<Action>, String> {
 // anything else is a parser bug, not a user error.
 fn patch_jump_target(action: &mut Action, target: usize) {
     match action {
-        Action::Jump(t) | Action::JumpIf(_, t) | Action::JumpUnless(_, t) => *t = target,
+        Action::Jump(t)
+        | Action::JumpIf(_, t)
+        | Action::JumpUnless(_, t)
+        | Action::BreakRepeat(t) => *t = target,
         _ => unreachable!("patch_jump_target called on non-jump action"),
     }
 }
@@ -1342,6 +1501,42 @@ fn cond_jump(expr: CondExpr) -> Action {
     }
 }
 
+// Parse a single token as either an integer literal or a variable reference.
+// Variable names must start with a letter or underscore — keeps `5x` from
+// being interpreted as `Var("5x")` after a failed integer parse.
+fn parse_expr_atom(token: &str, line_no: usize) -> Result<Expr, String> {
+    if let Ok(n) = token.parse::<i64>() {
+        return Ok(Expr::IntLit(n));
+    }
+    if is_identifier(token) {
+        return Ok(Expr::Var(token.to_string()));
+    }
+    Err(format!(
+        "line {}: '{}' is neither an integer nor a valid variable name",
+        line_no, token
+    ))
+}
+
+fn validate_identifier(token: &str, line_no: usize) -> Result<(), String> {
+    if is_identifier(token) {
+        Ok(())
+    } else {
+        Err(format!(
+            "line {}: '{}' is not a valid variable name",
+            line_no, token
+        ))
+    }
+}
+
+fn is_identifier(token: &str) -> bool {
+    let mut chars = token.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn advance_tick(mut tick: ResMut<Tick>) {
     tick.0 = tick.0.wrapping_add(1);
 }
@@ -1375,6 +1570,7 @@ fn step_workers(
             &mut Facing,
             &mut Inventory,
             &mut NavState,
+            &mut Variables,
             Option<&mut BumpCount>,
         ),
         (With<Worker>, Without<ResourceNode>, Without<Base>),
@@ -1395,7 +1591,7 @@ fn step_workers(
     // on the rare grass+wood overlap.
     let mut resource_claims: HashSet<GridPos> = workers
         .iter()
-        .filter_map(|(_, _, _, _, _, nav, _)| nav.reserved_tile)
+        .filter_map(|(_, _, _, _, _, nav, _, _)| nav.reserved_tile)
         .collect();
 
     // Snapshot of currently occupied worker tiles. Each successful move
@@ -1404,14 +1600,19 @@ fn step_workers(
     // turns to face the obstacle but doesn't move.
     let mut occupied: HashSet<GridPos> = workers
         .iter()
-        .map(|(_, pos, _, _, _, _, _)| *pos)
+        .map(|(_, pos, _, _, _, _, _, _)| *pos)
         .collect();
 
-    for (entity, mut pos, mut prog, mut facing, mut inv, mut nav, mut bumps) in &mut workers {
+    for (entity, mut pos, mut prog, mut facing, mut inv, mut nav, mut vars, mut bumps) in
+        &mut workers
+    {
         if prog.instructions.is_empty() {
             continue;
         }
-        let action = prog.instructions[prog.pc];
+        // Clone because Action::Set / Repeat carry String / Expr — Action
+        // can no longer be Copy. The clone is per worker per tick, which is
+        // negligible at 4Hz with this instruction size.
+        let action = prog.instructions[prog.pc].clone();
         let mut advance_pc = true;
         // Per-tick movement bookkeeping. `moved` resets the bump counter
         // (the worker isn't stuck); `blocked` increments it (intent
@@ -1591,6 +1792,43 @@ fn step_workers(
                 if !evaluate_condition(cond, &inv) {
                     prog.pc = target % prog.instructions.len();
                     advance_pc = false;
+                }
+            }
+            Action::BreakRepeat(target) => {
+                prog.repeat_stack.pop();
+                prog.pc = target % prog.instructions.len();
+                advance_pc = false;
+            }
+            Action::Set(name, expr) => {
+                let value = expr.eval(&vars);
+                vars.set(&name, Value::Int(value));
+            }
+            Action::Repeat { count_expr, end_pc } => {
+                let count = count_expr.eval(&vars);
+                if count > 0 {
+                    // Push the counter; the default advance_pc=true falls
+                    // through into the body on the next tick.
+                    prog.repeat_stack.push(count);
+                } else {
+                    // Skip the body entirely. pc jumps to the EndRepeat slot
+                    // and advance_pc=true bumps it one further, past the loop.
+                    prog.pc = end_pc;
+                }
+            }
+            Action::EndRepeat { start_pc } => {
+                // Decrement the innermost counter. > 0 → re-enter body next
+                // tick (pc = start_pc + 1 after advance). 0 → pop and fall
+                // through past the end of the loop. An empty stack here is
+                // only possible if a runtime jump landed on EndRepeat without
+                // first hitting its Repeat — not reachable today, treated as
+                // a fall-through.
+                if let Some(top) = prog.repeat_stack.last_mut() {
+                    *top -= 1;
+                    if *top > 0 {
+                        prog.pc = start_pc;
+                    } else {
+                        prog.repeat_stack.pop();
+                    }
                 }
             }
         }
@@ -1822,7 +2060,9 @@ const COMMENT_COLOR: egui::Color32 = egui::Color32::from_rgb(120, 120, 120); // 
 // source of truth would be cleaner but the two consumers want different
 // shapes (parser does slice-pattern matching, highlighter classifies one
 // identifier at a time), so the duplication is accepted for now.
-const KEYWORDS: &[&str] = &["if", "else", "while", "break", "continue", "not"];
+const KEYWORDS: &[&str] = &[
+    "if", "else", "while", "break", "continue", "not", "set", "repeat",
+];
 const VERBS: &[&str] = &[
     "pickup",
     "grab",
@@ -1942,7 +2182,10 @@ fn highlight_layout(src: &str, style: &egui::Style) -> egui::text::LayoutJob {
 fn editor_ui(
     mut contexts: EguiContexts,
     mut editor: ResMut<Editor>,
-    mut q: Query<(&mut Program, &Inventory, &mut NavState), With<Worker>>,
+    mut q: Query<
+        (&mut Program, &Inventory, &mut NavState, &mut Variables),
+        With<Worker>,
+    >,
     bases: Query<&Base>,
     tick: Res<Tick>,
 ) {
@@ -1958,6 +2201,8 @@ fn editor_ui(
             ui.monospace("if [not] carrying(kind) { ... } else { ... }");
             ui.monospace("while [not] carrying(kind) { ... }");
             ui.monospace("break | continue (inside a loop)");
+            ui.monospace("set name = <int|name>");
+            ui.monospace("repeat <int|name> { ... }");
             ui.label("'#' starts a comment.");
             ui.separator();
 
@@ -1978,13 +2223,18 @@ fn editor_ui(
                 match parse_program(&editor.source) {
                     Ok(instrs) => {
                         let n = instrs.len();
-                        for (mut prog, _, mut nav) in &mut q {
+                        for (mut prog, _, mut nav, mut vars) in &mut q {
                             prog.instructions = instrs.clone();
                             prog.pc = 0;
+                            prog.repeat_stack.clear();
                             // Drop any cached plan + reservation so the new
                             // program doesn't continue walking toward a tile
                             // the old script was targeting.
                             *nav = NavState::default();
+                            // Variables and repeat counters belong to the
+                            // previous program — clear so the new one starts
+                            // with a fresh scope.
+                            *vars = Variables::default();
                         }
                         editor.status = format!("Loaded {n} instruction(s).");
                     }
@@ -2002,17 +2252,29 @@ fn editor_ui(
             // same across them; sample the first. Energy is per-worker so we
             // sum it.
             ui.label(format!("workers: {}", q.iter().count()));
-            if let Some((prog, _, _)) = q.iter().next() {
+            if let Some((prog, _, _, vars)) = q.iter().next() {
                 ui.label(format!(
                     "pc: {} / {}",
                     prog.pc,
                     prog.instructions.len()
                 ));
+                // Show one worker's variables; per-worker state diverges as
+                // they hit different `set` instructions, but a single sample
+                // is enough to confirm the interpreter is doing something.
+                if !vars.map.is_empty() {
+                    ui.label("vars (worker 0):");
+                    let mut names: Vec<&String> = vars.map.keys().collect();
+                    names.sort();
+                    for name in names {
+                        let Value::Int(n) = vars.map[name];
+                        ui.monospace(format!("  {name} = {n}"));
+                    }
+                }
             }
             // Sum each kind across all worker inventories. Per-worker queue
             // contents aren't shown — that'd need N panels for N workers.
             let mut carried = [0u32; ResourceKind::COUNT];
-            for (_, inv, _) in &q {
+            for (_, inv, _, _) in &q {
                 for &k in &inv.queue {
                     carried[k as usize] += 1;
                 }
@@ -2370,6 +2632,7 @@ mod tests {
             Program {
                 instructions: vec![Action::Wait],
                 pc: 0,
+                repeat_stack: Vec::new(),
             },
         ));
     }
@@ -2391,6 +2654,7 @@ mod tests {
                         Target::Resource(ResourceKind::Energy),
                     )],
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id()
@@ -2463,6 +2727,7 @@ mod tests {
             Program {
                 instructions: vec![Action::Pickup(None)],
                 pc: 0,
+                repeat_stack: Vec::new(),
             },
         ));
         // Worker B — about to plan a fresh navigate_to(energy).
@@ -2482,6 +2747,7 @@ mod tests {
                         Target::Resource(ResourceKind::Energy),
                     )],
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id();
@@ -2531,6 +2797,7 @@ mod tests {
                 Program {
                     instructions: vec![Action::Pickup(None)],
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id();
@@ -2631,6 +2898,7 @@ mod tests {
                         Target::Resource(ResourceKind::Energy),
                     )],
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id();
@@ -2702,6 +2970,7 @@ mod tests {
                         Target::Resource(ResourceKind::Energy),
                     )],
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id();
@@ -2749,6 +3018,7 @@ mod tests {
                 Program {
                     instructions: vec![Action::Move(Direction::North)],
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id();
@@ -2789,6 +3059,7 @@ mod tests {
                 Program {
                     instructions: vec![Action::Move(Direction::North)],
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id();
@@ -2822,6 +3093,7 @@ mod tests {
                 Program {
                     instructions: vec![Action::Move(Direction::East)],
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id();
@@ -2864,6 +3136,7 @@ mod tests {
                 Program {
                     instructions: vec![Action::Move(Direction::North)],
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id();
@@ -2917,6 +3190,7 @@ mod tests {
         let pickup_prog = || Program {
             instructions: vec![Action::Pickup(None)],
             pc: 0,
+            repeat_stack: Vec::new(),
         };
         let make_worker = |w: &mut bevy::ecs::world::World| {
             w.spawn((
@@ -3488,6 +3762,7 @@ navigate_to(closest, base)
                 Program {
                     instructions,
                     pc: 0,
+                    repeat_stack: Vec::new(),
                 },
             ))
             .id()
@@ -3608,6 +3883,197 @@ navigate_to(closest, base)
     }
 
     // --- inventory queue ----------------------------------------------------
+
+    // --- set / repeat -------------------------------------------------------
+
+    #[test]
+    fn parse_program_compiles_set_with_literal_and_variable() {
+        let prog = parse_program("set x = 5\nset y=x\nSET z 7").unwrap();
+        assert_eq!(
+            prog,
+            vec![
+                Action::Set("x".into(), Expr::IntLit(5)),
+                Action::Set("y".into(), Expr::Var("x".into())),
+                Action::Set("z".into(), Expr::IntLit(7)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_program_rejects_invalid_variable_name() {
+        let err = parse_program("set 5x = 1").unwrap_err();
+        assert!(err.contains("line 1"), "{err}");
+        assert!(err.contains("5x"), "{err}");
+    }
+
+    #[test]
+    fn parse_program_compiles_repeat_block() {
+        let prog = parse_program("repeat 3 {\n  wait\n}\ndrop").unwrap();
+        assert_eq!(
+            prog,
+            vec![
+                Action::Repeat {
+                    count_expr: Expr::IntLit(3),
+                    end_pc: 2,
+                },
+                Action::Wait,
+                Action::EndRepeat { start_pc: 0 },
+                Action::Drop,
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_program_compiles_break_and_continue_inside_repeat() {
+        let prog = parse_program("repeat n {\n  break\n  continue\n}").unwrap();
+        assert_eq!(
+            prog,
+            vec![
+                Action::Repeat {
+                    count_expr: Expr::Var("n".into()),
+                    end_pc: 3,
+                },
+                // break leaves the block entirely (past the EndRepeat) and
+                // must drop the counter; continue lands on the EndRepeat so
+                // the counter is still decremented.
+                Action::BreakRepeat(4),
+                Action::Jump(3),
+                Action::EndRepeat { start_pc: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_program_break_inside_while_inside_repeat_targets_while() {
+        let prog = parse_program(
+            "repeat 2 {\n  while carrying energy {\n    break\n  }\n}",
+        )
+        .unwrap();
+        assert_eq!(prog[2], Action::Jump(4), "break targets the while's end");
+        assert_eq!(prog[4], Action::EndRepeat { start_pc: 0 });
+    }
+
+    #[test]
+    fn parse_program_rejects_unclosed_repeat() {
+        let err = parse_program("wait\nrepeat 2 {\n  wait").unwrap_err();
+        assert!(err.contains("unclosed `repeat`"), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn repeat_runs_body_count_times_then_falls_through() {
+        let mut world = jump_test_world();
+        let w = spawn_jump_test_worker(
+            &mut world,
+            Inventory::default(),
+            vec![
+                Action::Repeat {
+                    count_expr: Expr::IntLit(2),
+                    end_pc: 2,
+                },
+                Action::Wait,
+                Action::EndRepeat { start_pc: 0 },
+                Action::Drop,
+            ],
+        );
+        let mut schedule = Schedule::default();
+        schedule.add_systems(step_workers);
+
+        // Repeat, Wait, EndRepeat (-> back to body)
+        for _ in 0..3 {
+            schedule.run(&mut world);
+        }
+        assert_eq!(world.get::<Program>(w).unwrap().pc, 1, "second iteration");
+        assert_eq!(world.get::<Program>(w).unwrap().repeat_stack, vec![1]);
+
+        // Wait, EndRepeat (-> counter hits 0, fall through)
+        for _ in 0..2 {
+            schedule.run(&mut world);
+        }
+        assert_eq!(world.get::<Program>(w).unwrap().pc, 3, "past the loop");
+        assert!(world.get::<Program>(w).unwrap().repeat_stack.is_empty());
+    }
+
+    #[test]
+    fn repeat_with_non_positive_count_skips_body() {
+        let mut world = jump_test_world();
+        let w = spawn_jump_test_worker(
+            &mut world,
+            Inventory::default(),
+            vec![
+                Action::Repeat {
+                    count_expr: Expr::IntLit(0),
+                    end_pc: 2,
+                },
+                Action::Wait,
+                Action::EndRepeat { start_pc: 0 },
+                Action::Drop,
+            ],
+        );
+        let mut schedule = Schedule::default();
+        schedule.add_systems(step_workers);
+        schedule.run(&mut world);
+
+        assert_eq!(world.get::<Program>(w).unwrap().pc, 3);
+        assert!(world.get::<Program>(w).unwrap().repeat_stack.is_empty());
+    }
+
+    #[test]
+    fn set_stores_variable_and_repeat_reads_it() {
+        let mut world = jump_test_world();
+        let w = spawn_jump_test_worker(
+            &mut world,
+            Inventory::default(),
+            vec![
+                Action::Set("n".into(), Expr::IntLit(1)),
+                Action::Repeat {
+                    count_expr: Expr::Var("n".into()),
+                    end_pc: 3,
+                },
+                Action::Wait,
+                Action::EndRepeat { start_pc: 1 },
+                Action::Drop,
+            ],
+        );
+        let mut schedule = Schedule::default();
+        schedule.add_systems(step_workers);
+        // Set, Repeat (push 1), Wait, EndRepeat (0 -> fall through)
+        for _ in 0..4 {
+            schedule.run(&mut world);
+        }
+
+        assert_eq!(
+            world.get::<Variables>(w).unwrap().get("n"),
+            Some(&Value::Int(1))
+        );
+        assert_eq!(world.get::<Program>(w).unwrap().pc, 4);
+    }
+
+    #[test]
+    fn break_repeat_pops_counter_and_jumps() {
+        let mut world = jump_test_world();
+        let w = spawn_jump_test_worker(
+            &mut world,
+            Inventory::default(),
+            vec![
+                Action::Repeat {
+                    count_expr: Expr::IntLit(5),
+                    end_pc: 2,
+                },
+                Action::BreakRepeat(3),
+                Action::EndRepeat { start_pc: 0 },
+                Action::Drop,
+            ],
+        );
+        let mut schedule = Schedule::default();
+        schedule.add_systems(step_workers);
+        schedule.run(&mut world);
+        assert_eq!(world.get::<Program>(w).unwrap().repeat_stack, vec![5]);
+        schedule.run(&mut world);
+
+        assert_eq!(world.get::<Program>(w).unwrap().pc, 3);
+        assert!(world.get::<Program>(w).unwrap().repeat_stack.is_empty());
+    }
 
     #[test]
     fn inventory_starts_empty() {
