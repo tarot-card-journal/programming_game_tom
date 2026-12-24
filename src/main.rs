@@ -736,7 +736,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: 10_000.0,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_xyz(6.0, 14.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -1886,7 +1886,7 @@ fn orbit_camera_input(
 ) {
     let blocked_by_ui = contexts
         .ctx_mut()
-        .map(|c| c.is_pointer_over_area() || c.wants_pointer_input())
+        .map(|c| c.is_pointer_over_egui() || c.egui_wants_pointer_input())
         .unwrap_or(false);
 
     let mut delta = Vec2::ZERO;
@@ -2190,9 +2190,18 @@ fn editor_ui(
     tick: Res<Tick>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
-    egui::SidePanel::left("editor")
-        .default_width(260.0)
-        .show(ctx, |ui| {
+    // egui 0.36 dropped the Context-level `SidePanel::show(ctx, ..)`; panels
+    // are now laid out inside a root Ui that covers the viewport.
+    let mut viewport_ui = egui::Ui::new(
+        ctx.clone(),
+        "viewport".into(),
+        egui::UiBuilder::new()
+            .layer_id(egui::LayerId::background())
+            .max_rect(ctx.viewport_rect()),
+    );
+    egui::Panel::left("editor")
+        .default_size(260.0)
+        .show(&mut viewport_ui, |ui| {
             ui.heading("Worker Program");
             ui.label("One instruction per line. Tokens:");
             ui.monospace("N S E W Wait Drop");
