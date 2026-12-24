@@ -20,6 +20,23 @@ const RESPAWN_DELAY_TICKS: u64 = 10;
 // Per-worker per-tick chance (out of 100) of spontaneously exploding. Forces
 // regular deaths so respawn + UI behavior gets exercised during normal play.
 const EXPLOSION_CHANCE_PERCENT: u32 = 1;
+// A freshly-built worker is immune to the explosion roll for this many ticks
+// so it gets a chance to do something before potentially dying. Matched to
+// RESPAWN_DELAY_TICKS — same scale as the build window itself.
+const EXPLOSION_GRACE_TICKS: u64 = RESPAWN_DELAY_TICKS;
+// Candidate offsets from START at Manhattan distance 2. Printers land on the
+// first passable, unused offset so the build happens near the base instead
+// of at the death tile. Order is the visual ring clockwise starting north.
+const BUILD_PAD_OFFSETS: [(i32, i32); 8] = [
+    (0, -2),
+    (1, -1),
+    (2, 0),
+    (1, 1),
+    (0, 2),
+    (-1, 1),
+    (-2, 0),
+    (-1, -1),
+];
 const CARDINAL_DIRS: [Direction; 4] = [
     Direction::North,
     Direction::South,
@@ -433,6 +450,12 @@ impl Inventory {
 #[derive(Component, Default, Debug, Clone, Copy)]
 struct BumpCount(u32);
 
+// Absolute tick when this worker first spawned. should_explode uses this
+// for an EXPLOSION_GRACE_TICKS immunity so a freshly-built worker can't be
+// destroyed the same tick (or shortly after) it appears.
+#[derive(Component, Copy, Clone)]
+struct SpawnedAt(u64);
+
 #[derive(Component, Default)]
 struct Base {
     stored: [u32; ResourceKind::COUNT],
@@ -557,12 +580,22 @@ fn spawn_resource_node(
 #[derive(Resource, Default)]
 struct Tick(u64);
 
-// Pending worker rebuilds. Each entry is the absolute tick at which a fresh
-// worker should appear at START. respawn_workers drains entries whose due
-// tick has passed; multiple deaths build in parallel.
-#[derive(Resource, Default)]
-struct RespawnQueue {
-    pending: Vec<u64>,
+// Each pending build is its own entity carrying a due tick. respawn_workers
+// queries Printers, despawns those whose due tick has arrived, and spawns a
+// real Worker for each. Multiple deaths build in parallel — one Printer per
+// queued worker. Replaces the older `RespawnQueue` resource so visual and
+// state share a single source of truth.
+#[derive(Component, Copy, Clone)]
+struct Printer {
+    due_tick: u64,
+}
+
+// Visible aftermath of a worker death. The tile is treated as blocked
+// (added to step_workers' occupied set + BFS blocked set) until
+// `clear_at`, after which `clear_explosions` despawns the entity.
+#[derive(Component, Copy, Clone)]
+struct Explosion {
+    clear_at: u64,
 }
 
 // Per-tick percent chance a worker spontaneously explodes. Defaults to
@@ -575,6 +608,14 @@ impl Default for ExplosionChance {
     fn default() -> Self {
         Self(EXPLOSION_CHANCE_PERCENT)
     }
+}
+
+// Serial build pipeline: at most one Printer exists at a time. Every death
+// increments BuildQueue.pending; advance_build_queue spawns the next Printer
+// once the slot is open (no active Printer left from the previous build).
+#[derive(Resource, Default)]
+struct BuildQueue {
+    pending: u32,
 }
 
 #[derive(Resource)]
@@ -628,8 +669,8 @@ fn main() {
         .insert_resource(ClearColor(Color::srgb(0.05, 0.06, 0.09)))
         .insert_resource(Tick::default())
         .insert_resource(Editor::default())
-        .insert_resource(RespawnQueue::default())
         .insert_resource(ExplosionChance::default())
+        .insert_resource(BuildQueue::default())
         .insert_resource(Time::<Fixed>::from_hz(4.0))
         .add_systems(Startup, setup)
         .add_systems(
@@ -639,6 +680,8 @@ fn main() {
                 interpolate_transforms,
                 spin_energy,
                 update_carry_display,
+                animate_explosions,
+                animate_printers,
             ),
         )
         .add_systems(EguiPrimaryContextPass, editor_ui)
@@ -649,6 +692,8 @@ fn main() {
                 snapshot_anim_state,
                 step_workers,
                 respawn_workers,
+                advance_build_queue,
+                clear_explosions,
                 sync_anim_current,
             )
                 .chain(),
@@ -833,10 +878,29 @@ fn setup(
         slot_placeholder_mat: resource_assets.material_for(ResourceKind::Energy),
     };
     for grid_pos in worker_starts {
-        spawn_worker(&mut commands, grid_pos, initial.clone(), initial_yaw, &assets);
+        spawn_worker(&mut commands, grid_pos, initial.clone(), initial_yaw, &assets, 0);
     }
     commands.insert_resource(assets);
     commands.insert_resource(resource_assets);
+    commands.insert_resource(ExplosionAssets {
+        mesh: meshes.add(Cuboid::new(0.9, 0.9, 0.9)),
+        material: materials.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.45, 0.1),
+            emissive: LinearRgba::new(2.0, 0.9, 0.2, 1.0),
+            perceptual_roughness: 0.4,
+            ..default()
+        }),
+    });
+    commands.insert_resource(PrinterAssets {
+        mesh: meshes.add(Cuboid::new(0.7, 0.7, 0.7)),
+        material: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.25, 0.55, 0.95),
+            emissive: LinearRgba::new(0.2, 0.6, 1.8, 1.0),
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 0.5,
+            ..default()
+        }),
+    });
 }
 
 // Mesh/material handles shared across every worker spawn. Bundling them keeps
@@ -853,12 +917,28 @@ struct WorkerAssets {
     slot_placeholder_mat: Handle<StandardMaterial>,
 }
 
+// Mesh + emissive material for the explosion that lingers on a death tile.
+#[derive(Resource)]
+struct ExplosionAssets {
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+}
+
+// Mesh + emissive material for the printer placeholder that floats above the
+// base while a worker is being built.
+#[derive(Resource)]
+struct PrinterAssets {
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+}
+
 fn spawn_worker(
     commands: &mut Commands,
     grid_pos: GridPos,
     program: Vec<Action>,
     initial_yaw: f32,
     assets: &WorkerAssets,
+    spawned_at_tick: u64,
 ) {
     let (x, z) = grid_to_world(grid_pos.x, grid_pos.y);
     let world_pos = Vec3::new(x, 0.45, z);
@@ -869,6 +949,7 @@ fn spawn_worker(
             Inventory::default(),
             NavState::default(),
             BumpCount::default(),
+            SpawnedAt(spawned_at_tick),
             Program {
                 instructions: program,
                 pc: 0,
@@ -1141,32 +1222,17 @@ fn advance_tick(mut tick: ResMut<Tick>) {
     tick.0 = tick.0.wrapping_add(1);
 }
 
-// Drains RespawnQueue entries whose due tick has arrived, spawning a fresh
-// worker at a free start cell for each one. The new worker runs the editor's
-// last-compiled program so script edits the player made between death and
-// rebuild are respected.
+// Finds Printer entities whose due tick has arrived, despawns each, and
+// spawns a real Worker at the Printer's own tile. The new worker runs the
+// editor's last-compiled program so script edits the player made between
+// death and rebuild are respected.
 fn respawn_workers(
     mut commands: Commands,
     tick: Res<Tick>,
-    mut queue: ResMut<RespawnQueue>,
-    world: Res<World>,
     editor: Res<Editor>,
     worker_assets: Res<WorkerAssets>,
-    workers: Query<&GridPos, With<Worker>>,
+    printers: Query<(Entity, &Printer, &GridPos)>,
 ) {
-    // Partition pending entries into due (now) and waiting (future).
-    let current = tick.0;
-    let due = queue.pending.iter().filter(|&&t| t <= current).count();
-    if due == 0 {
-        return;
-    }
-    queue.pending.retain(|&t| t > current);
-
-    // Avoid landing on a still-living worker (BFS will skip these but still
-    // expand through them).
-    let occupied: HashSet<GridPos> = workers.iter().copied().collect();
-    let spawn_cells = worker_start_positions(&world, START, due, &occupied);
-
     let initial_yaw = editor
         .compiled_program
         .iter()
@@ -1176,14 +1242,68 @@ fn respawn_workers(
         })
         .unwrap_or(0.0);
 
-    for pos in spawn_cells {
-        spawn_worker(
-            &mut commands,
-            pos,
-            editor.compiled_program.clone(),
-            initial_yaw,
-            &worker_assets,
-        );
+    for (entity, p, pos) in &printers {
+        if p.due_tick <= tick.0 {
+            commands.entity(entity).despawn();
+            spawn_worker(
+                &mut commands,
+                *pos,
+                editor.compiled_program.clone(),
+                initial_yaw,
+                &worker_assets,
+                tick.0,
+            );
+        }
+    }
+}
+
+// Despawns Explosion entities whose lifetime has elapsed. Runs after
+// step_workers so this tick's blocking semantics include the just-finished
+// ones; the cleanup itself is a no-op on the simulation until next tick.
+// Starts the next Printer when there's pending work and no active Printer
+// already building. Runs after respawn_workers so a printer that just
+// completed this tick frees the slot for the next one immediately.
+fn advance_build_queue(
+    mut commands: Commands,
+    tick: Res<Tick>,
+    world: Res<World>,
+    printer_assets: Res<PrinterAssets>,
+    mut queue: ResMut<BuildQueue>,
+    printers: Query<&Printer>,
+) {
+    if queue.pending == 0 {
+        return;
+    }
+    // Only printers with due_tick > tick.0 are still active — anything due
+    // this tick was already despawned by respawn_workers earlier in the
+    // chain (the despawn is queued but its semantic effect is "the slot is
+    // open for a new Printer this tick").
+    if printers.iter().any(|p| p.due_tick > tick.0) {
+        return;
+    }
+    queue.pending -= 1;
+    let pad = build_pad(&world);
+    let (px, pz) = grid_to_world(pad.x, pad.y);
+    commands.spawn((
+        Printer {
+            due_tick: tick.0 + RESPAWN_DELAY_TICKS,
+        },
+        pad,
+        Mesh3d(printer_assets.mesh.clone()),
+        MeshMaterial3d(printer_assets.material.clone()),
+        Transform::from_xyz(px, 1.6, pz).with_scale(Vec3::splat(0.1)),
+    ));
+}
+
+fn clear_explosions(
+    mut commands: Commands,
+    tick: Res<Tick>,
+    explosions: Query<(Entity, &Explosion)>,
+) {
+    for (entity, ex) in &explosions {
+        if ex.clear_at <= tick.0 {
+            commands.entity(entity).despawn();
+        }
     }
 }
 
@@ -1194,15 +1314,18 @@ fn respawn_workers(
 fn step_workers(
     world: Res<World>,
     assets: Res<ResourceAssets>,
+    explosion_assets: Res<ExplosionAssets>,
     tick: Res<Tick>,
     explosion_chance: Res<ExplosionChance>,
-    mut respawn_queue: ResMut<RespawnQueue>,
+    mut build_queue: ResMut<BuildQueue>,
     mut commands: Commands,
     resource_q: Query<
         (Entity, &GridPos, &ResourceNode),
         (With<ResourceNode>, Without<Worker>, Without<Base>),
     >,
     mut base_q: Query<(&GridPos, &mut Base), (Without<Worker>, Without<ResourceNode>)>,
+    explosion_q: Query<&GridPos, (With<Explosion>, Without<Worker>, Without<Base>, Without<Printer>)>,
+    printer_q: Query<&GridPos, (With<Printer>, Without<Worker>, Without<Base>, Without<Explosion>)>,
     mut workers: Query<
         (
             Entity,
@@ -1212,8 +1335,9 @@ fn step_workers(
             &mut Inventory,
             &mut NavState,
             Option<&mut BumpCount>,
+            Option<&SpawnedAt>,
         ),
-        (With<Worker>, Without<ResourceNode>, Without<Base>),
+        (With<Worker>, Without<ResourceNode>, Without<Base>, Without<Explosion>, Without<Printer>),
     >,
 ) {
     // Tile actions taken so far this tick. The first worker to attempt a
@@ -1231,25 +1355,38 @@ fn step_workers(
     // on the rare grass+wood overlap.
     let mut resource_claims: HashSet<GridPos> = workers
         .iter()
-        .filter_map(|(_, _, _, _, _, nav, _)| nav.reserved_tile)
+        .filter_map(|(_, _, _, _, _, nav, _, _)| nav.reserved_tile)
         .collect();
 
     // Snapshot of currently occupied worker tiles. Each successful move
     // updates the set so later workers in this tick see fresh occupancy.
     // Stepping into an occupied tile is a no-op ("bump"); the worker still
-    // turns to face the obstacle but doesn't move.
+    // turns to face the obstacle but doesn't move. Explosion + Printer
+    // tiles are included here AND in BFS so plans route around them for
+    // their RESPAWN_DELAY_TICKS lifetime — Printers block the cell where a
+    // fresh worker is being built.
+    let static_blockers: HashSet<GridPos> = explosion_q
+        .iter()
+        .copied()
+        .chain(printer_q.iter().copied())
+        .collect();
     let mut occupied: HashSet<GridPos> = workers
         .iter()
-        .map(|(_, pos, _, _, _, _, _)| *pos)
+        .map(|(_, pos, _, _, _, _, _, _)| *pos)
+        .chain(static_blockers.iter().copied())
         .collect();
 
-    for (entity, mut pos, mut prog, mut facing, mut inv, mut nav, mut bumps) in &mut workers {
+    for (entity, mut pos, mut prog, mut facing, mut inv, mut nav, mut bumps, spawned_at) in
+        &mut workers
+    {
         // Random explosion: 1% chance per tick per worker. Forces deaths
         // to happen during normal play so respawn + UI keep getting
         // exercised. Same despawn-and-spill code path as the MAX_BUMPS
         // stuck-worker case, so worker tile, occupancy, claims all line up
         // for the rest of this tick — we just stop processing this worker.
-        if should_explode(tick.0, entity.index_u32(), explosion_chance.0) {
+        // Workers within the grace window are immune (see should_explode).
+        let spawned_tick = spawned_at.copied().map(|s| s.0).unwrap_or(0);
+        if should_explode(tick.0, entity.index_u32(), explosion_chance.0, spawned_tick) {
             occupied.remove(&*pos);
             despawn_with_spill(
                 &mut commands,
@@ -1258,8 +1395,9 @@ fn step_workers(
                 &mut inv,
                 &mut nav,
                 &assets,
+                &explosion_assets,
                 &mut resource_claims,
-                &mut respawn_queue,
+                &mut build_queue,
                 tick.0,
             );
             continue;
@@ -1352,12 +1490,14 @@ fn step_workers(
 
                 // Lazy plan: only recompute when we have no cached steps.
                 // The initial plan ignores other workers — they're transient
-                // obstacles, no point routing around them eagerly.
+                // obstacles — but explosions and printers persist for
+                // RESPAWN_DELAY_TICKS, so they're worth routing around
+                // eagerly.
                 if nav.plan.is_empty() {
                     if let Some(prev) = nav.reserved_tile.take() {
                         resource_claims.remove(&prev);
                     }
-                    let plan = make_plan(*pos, &resource_claims, &HashSet::new());
+                    let plan = make_plan(*pos, &resource_claims, &static_blockers);
                     if let (Target::Resource(_), false) = (target, plan.is_empty()) {
                         let dest = path_destination(*pos, &plan);
                         nav.reserved_tile = Some(dest);
@@ -1453,8 +1593,9 @@ fn step_workers(
                         &mut inv,
                         &mut nav,
                         &assets,
+                        &explosion_assets,
                         &mut resource_claims,
-                        &mut respawn_queue,
+                        &mut build_queue,
                         tick.0,
                     );
                 }
@@ -1467,8 +1608,10 @@ fn step_workers(
 // derive the destination of a BFS path so it can be reserved without changing
 // find_path's signature.
 // Centralizes the death sequence: release any reservation, drop carried
-// resources back onto the tile, despawn the entity, and queue a respawn
-// timer. Shared by the MAX_BUMPS-stuck path and the per-tick explosion roll.
+// resources back onto the tile, despawn the worker, spawn an Explosion that
+// blocks the death tile + renders for RESPAWN_DELAY_TICKS, and add one to
+// the BuildQueue so advance_build_queue eventually spawns a replacement.
+// Shared by the MAX_BUMPS-stuck path and the per-tick explosion roll.
 #[allow(clippy::too_many_arguments)]
 fn despawn_with_spill(
     commands: &mut Commands,
@@ -1477,8 +1620,9 @@ fn despawn_with_spill(
     inv: &mut Inventory,
     nav: &mut NavState,
     assets: &ResourceAssets,
+    explosion_assets: &ExplosionAssets,
     resource_claims: &mut HashSet<GridPos>,
-    respawn_queue: &mut RespawnQueue,
+    build_queue: &mut BuildQueue,
     current_tick: u64,
 ) {
     if let Some(prev) = nav.reserved_tile.take() {
@@ -1488,14 +1632,49 @@ fn despawn_with_spill(
         spawn_resource_node(commands, assets, kind, pos);
     }
     commands.entity(entity).despawn();
-    respawn_queue.pending.push(current_tick + RESPAWN_DELAY_TICKS);
+    let (ex, ez) = grid_to_world(pos.x, pos.y);
+    commands.spawn((
+        Explosion {
+            clear_at: current_tick + RESPAWN_DELAY_TICKS,
+        },
+        pos,
+        Mesh3d(explosion_assets.mesh.clone()),
+        MeshMaterial3d(explosion_assets.material.clone()),
+        Transform::from_xyz(ex, 0.5, ez),
+    ));
+    build_queue.pending += 1;
+}
+
+// First passable BUILD_PAD_OFFSETS cell — that's where the (one) active
+// Printer lives. Falls back to START if every offset is impassable (very
+// rare given ensure_connected guarantees connectivity).
+fn build_pad(world: &World) -> GridPos {
+    for (dx, dy) in BUILD_PAD_OFFSETS {
+        let pad = GridPos {
+            x: START.x + dx,
+            y: START.y + dy,
+        };
+        if matches!(world.get(pad.x, pad.y), Some(t) if t.passable()) {
+            return pad;
+        }
+    }
+    START
 }
 
 // Deterministic per-worker per-tick explosion roll. Returns true with
 // approximately `chance_percent` probability — varies by tick AND entity
 // index so different workers don't all explode together. Tests pass 0 to
-// disable.
-fn should_explode(current_tick: u64, entity_index: u32, chance_percent: u32) -> bool {
+// disable. Workers within EXPLOSION_GRACE_TICKS of `spawned_at` are immune
+// regardless of the roll.
+fn should_explode(
+    current_tick: u64,
+    entity_index: u32,
+    chance_percent: u32,
+    spawned_at: u64,
+) -> bool {
+    if current_tick.saturating_sub(spawned_at) < EXPLOSION_GRACE_TICKS {
+        return false;
+    }
     chance_percent > 0
         && tile_hash(current_tick as i32, entity_index as i32) % 100 < chance_percent
 }
@@ -1614,6 +1793,49 @@ fn spin_energy(time: Res<Time>, mut q: Query<(&ResourceNode, &mut Transform)>) {
     }
 }
 
+// Animate explosions: scale shrinks from 1.0 → 0.0 across the lifetime,
+// using the interpolation fraction inside the current fixed-tick step so
+// the visual is buttery-smooth. clear_explosions handles actual despawn.
+fn animate_explosions(
+    fixed_time: Res<Time<Fixed>>,
+    tick: Res<Tick>,
+    mut q: Query<(&Explosion, &mut Transform)>,
+) {
+    let frac = fixed_time.overstep_fraction();
+    for (ex, mut tf) in &mut q {
+        let ticks_left = ex.clear_at.saturating_sub(tick.0) as f32;
+        let remaining = (ticks_left - frac).max(0.0) / RESPAWN_DELAY_TICKS as f32;
+        let scale = remaining.clamp(0.0, 1.0);
+        tf.scale = Vec3::splat(scale);
+        tf.rotate_y(frac * 0.2);
+    }
+}
+
+// Animate printers: scale grows 0.1 → 1.0 over RESPAWN_DELAY_TICKS, with a
+// gentle hover bob so the "building" placeholder reads as alive. Hovers
+// above its own GridPos — the tile where the rebuilt worker will appear.
+fn animate_printers(
+    fixed_time: Res<Time<Fixed>>,
+    tick: Res<Tick>,
+    time: Res<Time>,
+    mut q: Query<(&Printer, &GridPos, &mut Transform)>,
+) {
+    let frac = fixed_time.overstep_fraction();
+    let seconds = time.elapsed_secs();
+    for (p, pos, mut tf) in &mut q {
+        let (px, pz) = grid_to_world(pos.x, pos.y);
+        let ticks_left = p.due_tick.saturating_sub(tick.0) as f32;
+        // elapsed includes the current step's fractional progress so the
+        // visual finishes growing exactly when respawn_workers fires.
+        let elapsed = ((RESPAWN_DELAY_TICKS as f32) - ticks_left + frac)
+            .clamp(0.0, RESPAWN_DELAY_TICKS as f32);
+        let scale = (0.1 + 0.9 * (elapsed / RESPAWN_DELAY_TICKS as f32)).min(1.0);
+        tf.scale = Vec3::splat(scale);
+        tf.translation = Vec3::new(px, 1.6 + (seconds * 2.0).sin() * 0.1, pz);
+        tf.rotate_y(0.05);
+    }
+}
+
 // Runs in FixedUpdate BEFORE step_workers. Snapshots the previous-frame state
 // of every interpolated component, so step_workers only has to write "current"
 // values. Doing this unconditionally is what prevents the visual "pop-back"
@@ -1670,7 +1892,8 @@ fn editor_ui(
     mut q: Query<(&mut Program, &Inventory, &mut NavState), With<Worker>>,
     bases: Query<&Base>,
     tick: Res<Tick>,
-    respawn_queue: Res<RespawnQueue>,
+    printers: Query<&Printer>,
+    queue: Res<BuildQueue>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     egui::SidePanel::left("editor")
@@ -1729,21 +1952,22 @@ fn editor_ui(
                     prog.instructions.len()
                 ));
             }
-            if !respawn_queue.pending.is_empty() {
-                ui.label(format!("building: {}", respawn_queue.pending.len()));
-                // Sort soonest-due first so the most-progressed bar is on
-                // top. The shared timer length means progress = elapsed
-                // ticks / RESPAWN_DELAY_TICKS.
-                let mut due: Vec<u64> = respawn_queue.pending.iter().copied().collect();
-                due.sort();
-                for due_tick in due {
-                    let ticks_left = due_tick.saturating_sub(tick.0);
+            let active = printers.iter().count();
+            let total_pending = active + queue.pending as usize;
+            if total_pending > 0 {
+                ui.label(format!("building: {total_pending}"));
+                // Progress bar for the (at most one) active build.
+                for p in &printers {
+                    let ticks_left = p.due_tick.saturating_sub(tick.0);
                     let elapsed = RESPAWN_DELAY_TICKS.saturating_sub(ticks_left);
                     let progress = elapsed as f32 / RESPAWN_DELAY_TICKS as f32;
                     ui.add(
                         egui::ProgressBar::new(progress.clamp(0.0, 1.0))
                             .text(format!("{elapsed}/{RESPAWN_DELAY_TICKS}")),
                     );
+                }
+                if queue.pending > 0 {
+                    ui.label(format!("queued: {}", queue.pending));
                 }
             }
             // Sum each kind across all worker inventories. Per-worker queue
@@ -2092,12 +2316,28 @@ mod tests {
         inv.queue.iter().filter(|&&k| k == kind).count() as u32
     }
 
-    // Insert the resources that step_workers needs beyond World + assets.
+    fn dummy_explosion_assets() -> ExplosionAssets {
+        ExplosionAssets {
+            mesh: Handle::default(),
+            material: Handle::default(),
+        }
+    }
+
+    fn dummy_printer_assets() -> PrinterAssets {
+        PrinterAssets {
+            mesh: Handle::default(),
+            material: Handle::default(),
+        }
+    }
+
+    // Insert the resources that step_workers needs beyond World + ResourceAssets.
     // Most tests want explosions disabled (chance = 0) so they aren't flaky.
     fn install_step_workers_resources(world: &mut bevy::ecs::world::World) {
         world.insert_resource(Tick::default());
-        world.insert_resource(RespawnQueue::default());
         world.insert_resource(ExplosionChance(0));
+        world.insert_resource(BuildQueue::default());
+        world.insert_resource(dummy_explosion_assets());
+        world.insert_resource(dummy_printer_assets());
     }
 
     // Spawn a stationary worker that runs Wait forever — useful as an
@@ -2907,30 +3147,49 @@ navigate_to(closest, base)
 
     #[test]
     fn should_explode_returns_false_when_chance_is_zero() {
-        // Sample a range — none should ever fire.
-        for tick in 0..1000u64 {
+        // Sample a range — none should ever fire (chance=0, grace passed).
+        for tick in EXPLOSION_GRACE_TICKS..(EXPLOSION_GRACE_TICKS + 1000) {
             for ent in 0..10u32 {
-                assert!(!should_explode(tick, ent, 0), "tick={tick} ent={ent}");
+                assert!(
+                    !should_explode(tick, ent, 0, 0),
+                    "tick={tick} ent={ent}"
+                );
             }
         }
     }
 
     #[test]
     fn should_explode_returns_true_when_chance_is_100() {
-        for tick in 0..50u64 {
+        // Start past the grace window with spawned_at = 0.
+        for tick in EXPLOSION_GRACE_TICKS..(EXPLOSION_GRACE_TICKS + 50) {
             for ent in 0..5u32 {
-                assert!(should_explode(tick, ent, 100));
+                assert!(should_explode(tick, ent, 100, 0));
             }
         }
     }
 
     #[test]
+    fn should_explode_is_blocked_by_grace_period() {
+        // Even at chance=100, within EXPLOSION_GRACE_TICKS of spawn the
+        // worker must not explode.
+        for tick in 0..EXPLOSION_GRACE_TICKS {
+            assert!(
+                !should_explode(tick, 0, 100, 0),
+                "tick {tick} should be in grace window"
+            );
+        }
+        // First tick past the grace window: explosion is allowed.
+        assert!(should_explode(EXPLOSION_GRACE_TICKS, 0, 100, 0));
+    }
+
+    #[test]
     fn should_explode_is_deterministic_per_tick_and_entity() {
-        // Same inputs → same output, every time.
-        for tick in [0, 7, 100, 9999].iter().copied() {
+        // Same inputs → same output, every time. Use spawned_at = 0 and
+        // ticks past the grace window so chance==1 still fires sometimes.
+        for tick in [11u64, 100, 9999].iter().copied() {
             for ent in [0, 1, 2, 17, 42].iter().copied() {
-                let a = should_explode(tick, ent, 1);
-                let b = should_explode(tick, ent, 1);
+                let a = should_explode(tick, ent, 1, 0);
+                let b = should_explode(tick, ent, 1, 0);
                 assert_eq!(a, b);
             }
         }
@@ -2938,13 +3197,15 @@ navigate_to(closest, base)
 
     #[test]
     fn should_explode_rate_is_roughly_one_percent() {
-        // Sample 10k rolls and verify the rate is within reasonable bounds
-        // of 1%. Deterministic hash so the bound can be tight without flake.
+        // Sample 10k rolls past the grace window and verify the rate is
+        // within reasonable bounds of 1%. Deterministic hash so the bound
+        // can be tight without flake.
         let mut hits = 0u32;
         let trials = 10_000u32;
-        for tick in 0..100u64 {
+        let start = EXPLOSION_GRACE_TICKS;
+        for tick in start..(start + 100) {
             for ent in 0..100u32 {
-                if should_explode(tick, ent, 1) {
+                if should_explode(tick, ent, 1, 0) {
                     hits += 1;
                 }
             }
@@ -2982,18 +3243,17 @@ navigate_to(closest, base)
 
         // Seed tick at a known value so the due tick is predictable.
         world.insert_resource(Tick(50));
-        world.insert_resource(RespawnQueue::default());
         world.insert_resource(ExplosionChance(0));
+        world.insert_resource(BuildQueue::default());
+        world.insert_resource(dummy_explosion_assets());
+        world.insert_resource(dummy_printer_assets());
         let mut schedule = Schedule::default();
         schedule.add_systems(step_workers);
         schedule.run(&mut world);
 
-        let queue = world.resource::<RespawnQueue>();
-        assert_eq!(
-            queue.pending,
-            vec![50 + RESPAWN_DELAY_TICKS],
-            "death at tick 50 should queue a respawn at tick 50 + RESPAWN_DELAY_TICKS"
-        );
+        // The death should enqueue a single build (no Printer spawned yet —
+        // advance_build_queue handles that next tick).
+        assert_eq!(world.resource::<BuildQueue>().pending, 1);
     }
 
     #[test]
@@ -3024,9 +3284,13 @@ navigate_to(closest, base)
             ))
             .id();
 
-        world.insert_resource(Tick(7));
-        world.insert_resource(RespawnQueue::default());
+        // Past the explosion grace window so the roll fires (test worker
+        // doesn't carry SpawnedAt, so the helper treats it as spawned at 0).
+        world.insert_resource(Tick(EXPLOSION_GRACE_TICKS + 7));
         world.insert_resource(ExplosionChance(100));
+        world.insert_resource(BuildQueue::default());
+        world.insert_resource(dummy_explosion_assets());
+        world.insert_resource(dummy_printer_assets());
         let mut schedule = Schedule::default();
         schedule.add_systems(step_workers);
         schedule.run(&mut world);
@@ -3039,8 +3303,179 @@ navigate_to(closest, base)
             .count();
         assert_eq!(spilled, 1, "carried item should spill onto tile");
         assert_eq!(
-            world.resource::<RespawnQueue>().pending,
-            vec![7 + RESPAWN_DELAY_TICKS]
+            world.resource::<BuildQueue>().pending,
+            1,
+            "explosion should enqueue a build"
+        );
+        // Explosion sits at the death tile; no Printer yet (advance_build_queue
+        // is a separate system).
+        let explosion_tiles: Vec<GridPos> = world
+            .query::<(&Explosion, &GridPos)>()
+            .iter(&world)
+            .map(|(_, p)| *p)
+            .collect();
+        assert_eq!(explosion_tiles, vec![GridPos { x: 5, y: 5 }]);
+        // No Printer exists yet — that's a job for advance_build_queue.
+        assert_eq!(world.query::<&Printer>().iter(&world).count(), 0);
+    }
+
+    #[test]
+    fn explosion_blocks_a_worker_from_stepping_in() {
+        let mut world = bevy::ecs::world::World::new();
+        world.insert_resource(World {
+            tiles: vec![Terrain::Grass; (GRID_W * GRID_H) as usize],
+        });
+        world.insert_resource(dummy_resource_assets());
+
+        // Pre-seed an Explosion sitting at A's target tile.
+        world.spawn((
+            Explosion {
+                clear_at: 100, // far in the future, not relevant for this tick
+            },
+            GridPos { x: 5, y: 4 },
+        ));
+        let a = world
+            .spawn((
+                Worker,
+                GridPos { x: 5, y: 5 },
+                Inventory::default(),
+                NavState::default(),
+                BumpCount::default(),
+                Facing {
+                    prev_yaw: 0.0,
+                    current_yaw: 0.0,
+                },
+                Program {
+                    instructions: vec![Action::Move(Direction::North)],
+                    pc: 0,
+                },
+            ))
+            .id();
+
+        install_step_workers_resources(&mut world);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(step_workers);
+        schedule.run(&mut world);
+
+        assert_eq!(
+            *world.get::<GridPos>(a).unwrap(),
+            GridPos { x: 5, y: 5 },
+            "worker should be blocked by the explosion tile"
+        );
+    }
+
+    #[test]
+    fn clear_explosions_despawns_expired_entities() {
+        let mut world = bevy::ecs::world::World::new();
+        world.insert_resource(Tick(42));
+        let stale = world
+            .spawn((
+                Explosion { clear_at: 42 }, // exactly due
+                GridPos { x: 1, y: 1 },
+            ))
+            .id();
+        let fresh = world
+            .spawn((
+                Explosion { clear_at: 50 }, // still active
+                GridPos { x: 2, y: 2 },
+            ))
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(clear_explosions);
+        schedule.run(&mut world);
+
+        assert!(
+            world.get_entity(stale).is_err(),
+            "expired explosion should be despawned"
+        );
+        assert!(
+            world.get_entity(fresh).is_ok(),
+            "fresh explosion should survive"
+        );
+    }
+
+    #[test]
+    fn advance_build_queue_starts_a_printer_when_slot_is_open() {
+        let mut world = bevy::ecs::world::World::new();
+        world.insert_resource(World {
+            tiles: vec![Terrain::Grass; (GRID_W * GRID_H) as usize],
+        });
+        world.insert_resource(Tick(42));
+        world.insert_resource(BuildQueue { pending: 3 });
+        world.insert_resource(dummy_printer_assets());
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(advance_build_queue);
+        schedule.run(&mut world);
+
+        // One Printer should now be active; queue dropped by 1.
+        let printers: Vec<&Printer> = world.query::<&Printer>().iter(&world).collect();
+        assert_eq!(printers.len(), 1);
+        assert_eq!(printers[0].due_tick, 42 + RESPAWN_DELAY_TICKS);
+        assert_eq!(world.resource::<BuildQueue>().pending, 2);
+    }
+
+    #[test]
+    fn advance_build_queue_does_not_start_while_one_is_active() {
+        let mut world = bevy::ecs::world::World::new();
+        world.insert_resource(World {
+            tiles: vec![Terrain::Grass; (GRID_W * GRID_H) as usize],
+        });
+        world.insert_resource(Tick(10));
+        world.insert_resource(BuildQueue { pending: 5 });
+        world.insert_resource(dummy_printer_assets());
+        // Active printer not yet due.
+        world.spawn((
+            Printer { due_tick: 20 },
+            GridPos { x: 7, y: 5 },
+        ));
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(advance_build_queue);
+        schedule.run(&mut world);
+
+        // Still only the one printer; queue unchanged.
+        assert_eq!(world.query::<&Printer>().iter(&world).count(), 1);
+        assert_eq!(world.resource::<BuildQueue>().pending, 5);
+    }
+
+    #[test]
+    fn respawn_workers_replaces_due_printer_with_worker() {
+        let mut world = bevy::ecs::world::World::new();
+        world.insert_resource(World {
+            tiles: vec![Terrain::Grass; (GRID_W * GRID_H) as usize],
+        });
+        world.insert_resource(Tick(10));
+        world.insert_resource(Editor::default());
+        // Use dummy WorkerAssets via Handle::default — no rendering in test.
+        world.insert_resource(WorkerAssets {
+            body_mesh: Handle::default(),
+            body_mat: Handle::default(),
+            nose_mesh: Handle::default(),
+            nose_mat: Handle::default(),
+            slot_mesh: Handle::default(),
+            slot_placeholder_mat: Handle::default(),
+        });
+        let printer = world
+            .spawn((Printer { due_tick: 10 }, GridPos { x: 5, y: 7 }))
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(respawn_workers);
+        schedule.run(&mut world);
+
+        assert!(
+            world.get_entity(printer).is_err(),
+            "completed printer should despawn"
+        );
+        let workers: Vec<(&Worker, &GridPos)> =
+            world.query::<(&Worker, &GridPos)>().iter(&world).collect();
+        assert_eq!(workers.len(), 1, "one worker should spawn from the printer");
+        assert_eq!(
+            *workers[0].1,
+            GridPos { x: 5, y: 7 },
+            "worker should spawn at the printer's own cell"
         );
     }
 }
